@@ -374,6 +374,17 @@ export function registerAuthRoutes(app: Hono<{ Bindings: Bindings }>) {
     }
   });
 
+  app.delete('/api/notifications', authenticateUser, async (c: any) => {
+    try {
+      const { userId } = c.get('user');
+      await c.env.DB.prepare('DELETE FROM notifications WHERE user_id = ?').bind(userId).run();
+      return c.json({ success: true });
+    } catch (error) {
+      console.error('Clear all error:', error);
+      return c.json({ error: 'Failed to clear notifications' }, 500);
+    }
+  });
+
   // ── Forgot / Reset Password ─────────────────────────
 
   app.post('/api/user/forgot-password', async (c) => {

@@ -133,7 +133,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       const id = c.req.param('id');
       await c.env.DB.prepare('DELETE FROM records WHERE level_id = ?').bind(id).run();
       await c.env.DB.prepare('DELETE FROM claims WHERE level_id = ?').bind(id).run();
-      await c.env.DB.prepare('DELETE FROM pending_submissions WHERE level_id = ?').bind(id).run();
+      await c.env.DB.prepare("UPDATE pending_submissions SET status = 'deleted' WHERE level_id = ? AND status IN ('pending', 'approved')").bind(id).run();
       await c.env.DB.prepare('DELETE FROM levels WHERE id = ?').bind(id).run();
       await renumberHkgdRanks(c.env.DB);
       notifyContentChanged(c.env);
@@ -227,9 +227,14 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.delete('/api/records/:recordId', authenticateToken, async (c) => {
     try {
       const recordId = parseInt(c.req.param('recordId'));
-      const record = await c.env.DB.prepare('SELECT level_id FROM records WHERE id = ?').bind(recordId).first() as any;
+      const record = await c.env.DB.prepare('SELECT level_id, player FROM records WHERE id = ?').bind(recordId).first() as any;
       if (!record) return c.json({ error: 'Record not found' }, 404);
       await c.env.DB.prepare('DELETE FROM records WHERE id = ?').bind(recordId).run();
+      await c.env.DB.prepare(`
+        UPDATE pending_submissions SET status = 'deleted'
+        WHERE status = 'approved' AND level_id = ?
+          AND (submitted_by = ? OR JSON_EXTRACT(record_data, '$.player') = ?)
+      `).bind(record.level_id, record.player, record.player).run();
       const remaining = await c.env.DB.prepare('SELECT COUNT(*) as cnt FROM records WHERE level_id = ?').bind(record.level_id).first() as any;
       if (remaining && remaining.cnt === 0) {
         await c.env.DB.prepare('DELETE FROM levels WHERE id = ?').bind(record.level_id).run();

@@ -120,6 +120,10 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
 
   app.delete('/api/platformer-levels/:id', authenticateToken, async (c) => {
     try {
+      const plat = await c.env.DB.prepare('SELECT level_id FROM platformer_levels WHERE id = ?').bind(c.req.param('id')).first() as any;
+      if (plat?.level_id) {
+        await c.env.DB.prepare("UPDATE pending_submissions SET status = 'deleted' WHERE is_platformer = 1 AND level_id = ? AND status IN ('pending', 'approved')").bind(plat.level_id).run();
+      }
       await c.env.DB.prepare('DELETE FROM platformer_levels WHERE id = ?').bind(c.req.param('id')).run();
       notifyContentChanged(c.env);
       return c.json({ message: 'Platformer level deleted successfully' });
@@ -202,9 +206,17 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.delete('/api/platformer-records/:recordId', authenticateToken, async (c) => {
     try {
       const recordId = parseInt(c.req.param('recordId'));
-      const record = await c.env.DB.prepare('SELECT level_id FROM platformer_records WHERE id = ?').bind(recordId).first() as any;
+      const record = await c.env.DB.prepare('SELECT level_id, player FROM platformer_records WHERE id = ?').bind(recordId).first() as any;
       if (!record) return c.json({ error: 'Platformer record not found' }, 404);
       await c.env.DB.prepare('DELETE FROM platformer_records WHERE id = ?').bind(recordId).run();
+      const plat = await c.env.DB.prepare('SELECT level_id FROM platformer_levels WHERE id = ?').bind(record.level_id).first() as any;
+      if (plat?.level_id) {
+        await c.env.DB.prepare(`
+          UPDATE pending_submissions SET status = 'deleted'
+          WHERE status = 'approved' AND is_platformer = 1 AND level_id = ?
+            AND (submitted_by = ? OR JSON_EXTRACT(record_data, '$.player') = ?)
+        `).bind(plat.level_id, record.player, record.player).run();
+      }
       const remaining = await c.env.DB.prepare('SELECT COUNT(*) as cnt FROM platformer_records WHERE level_id = ?').bind(record.level_id).first() as any;
       if (remaining && remaining.cnt === 0) {
         await c.env.DB.prepare('DELETE FROM platformer_levels WHERE id = ?').bind(record.level_id).run();
