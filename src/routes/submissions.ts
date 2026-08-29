@@ -3,6 +3,7 @@ import { Bindings, safe } from '../types';
 import { createNotification, computePoints } from '../helpers/utils';
 import { notifyContentChanged } from '../helpers/indexnow';
 import { renumberHkgdRanks } from '../helpers/cron';
+import { invalidateLevelsCache } from './levels';
 
 export function registerSubmissionRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.get('/api/pending-submissions', async (c) => {
@@ -161,6 +162,7 @@ export function registerSubmissionRoutes(app: Hono<{ Bindings: Bindings }>) {
           `).bind(sub.level_id, recordData?.player || sub.submitted_by, sub.submitted_at, recordData?.videoUrl || null, recordData?.fps ? String(recordData.fps) : null, recordPoints).run();
 
           await renumberHkgdRanks(c.env.DB);
+          await invalidateLevelsCache();
 
           const submitter = sub.submitted_by;
           if (submitter) {

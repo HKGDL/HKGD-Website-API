@@ -5,8 +5,27 @@ import { computePoints } from '../helpers/utils';
 import { notifyContentChanged } from '../helpers/indexnow';
 import { renumberHkgdRanks } from '../helpers/cron';
 
+const LEVELS_CACHE_KEY = 'https://hkgdl.dpdns.org/api/levels';
+const LEVELS_CACHE_TTL = 24 * 60 * 60; // 1 day (classic list changes ~every 2 days via AREDL cron)
+
+export async function invalidateLevelsCache() {
+  await caches.default.delete(LEVELS_CACHE_KEY).catch(() => {});
+}
+
 export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.get('/api/levels', async (c) => {
+    const cache = caches.default;
+    const cached = await cache.match(LEVELS_CACHE_KEY);
+    if (cached) {
+      return new Response(cached.body, {
+        status: cached.status,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': `public, s-maxage=${LEVELS_CACHE_TTL}`,
+        },
+      });
+    }
+
     try {
       const levels = await c.env.DB.prepare(`
         SELECT
@@ -39,7 +58,12 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
         records: recordsByLevel[level.id] || [],
       }));
 
-      return c.json(levelsWithRecords);
+      const body = JSON.stringify(levelsWithRecords);
+      const response = new Response(body, {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, s-maxage=${LEVELS_CACHE_TTL}` },
+      });
+      await caches.default.put(LEVELS_CACHE_KEY, response.clone());
+      return response;
     } catch (error) {
       console.error('Error fetching levels:', error);
       return c.json({ error: 'Failed to fetch levels' }, 500);
@@ -93,6 +117,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       ).run();
 
       notifyContentChanged(c.env);
+      await invalidateLevelsCache();
       return c.json({ id, message: 'Level created successfully' }, 201);
     } catch (error) {
       console.error('Error creating level:', error);
@@ -121,6 +146,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       ).run();
 
       notifyContentChanged(c.env);
+      await invalidateLevelsCache();
       return c.json({ message: 'Level updated successfully' });
     } catch (error) {
       console.error('Error updating level:', error);
@@ -137,6 +163,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       await c.env.DB.prepare('DELETE FROM levels WHERE id = ?').bind(id).run();
       await renumberHkgdRanks(c.env.DB);
       notifyContentChanged(c.env);
+      await invalidateLevelsCache();
       return c.json({ message: 'Level deleted successfully' });
     } catch (error) {
       console.error('Error deleting level:', error);
@@ -148,6 +175,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
     try {
       await renumberHkgdRanks(c.env.DB);
       notifyContentChanged(c.env);
+      await invalidateLevelsCache();
       return c.json({ message: 'Ranks renumbered successfully' });
     } catch (error) {
       console.error('Error renumbering ranks:', error);
@@ -184,6 +212,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       ).run();
 
       notifyContentChanged(c.env);
+      await invalidateLevelsCache();
       return c.json({ message: 'Record added successfully', id: result.meta.last_row_id, points }, 201);
     } catch (error) {
       console.error('Error adding record:', error);
@@ -217,6 +246,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       const result = await c.env.DB.prepare(`UPDATE records SET ${updates.join(', ')} WHERE id = ?`).bind(...values).run();
 
       if (result.meta.changes === 0) return c.json({ error: 'Record not found' }, 404);
+      await invalidateLevelsCache();
       return c.json({ message: 'Record updated successfully' });
     } catch (error) {
       console.error('Error updating record:', error);
@@ -239,6 +269,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       if (remaining && remaining.cnt === 0) {
         await c.env.DB.prepare('DELETE FROM levels WHERE id = ?').bind(record.level_id).run();
       }
+      await invalidateLevelsCache();
       return c.json({ message: 'Record deleted successfully' });
     } catch (error) {
       console.error('Error deleting record:', error);
@@ -264,6 +295,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
         updated++;
       }
 
+      await invalidateLevelsCache();
       return c.json({ success: true, message: `Set points for ${updated} levels (existing points preserved)` });
     } catch (error) {
       console.error('Recalculate points error:', error);

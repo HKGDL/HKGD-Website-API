@@ -3,6 +3,7 @@ import { Bindings } from '../types';
 import { authenticateToken } from '../helpers/auth';
 import { syncAredlRankings } from '../helpers/cron';
 import { notifyContentChanged } from '../helpers/indexnow';
+import { invalidateLevelsCache } from './levels';
 
 const GD_TRACKS = [
   'Stereo Madness','Back on Track','Polargeist','Dry Out','Base After Base',
@@ -77,6 +78,7 @@ export function registerSyncRoutes(app: Hono<{ Bindings: Bindings }>) {
       `).bind(`sync-${Date.now()}`, dateStr, 'AREDL Sync', 'system', 'sync', `AREDL sync completed. Updated ${updatedCount} level rankings.`, 'classic').run();
 
       notifyContentChanged(c.env);
+      await invalidateLevelsCache();
       return c.json({ success: true, message: `Synced ${updatedCount} levels with AREDL`, updatedLevels: updatedCount });
     } catch (error) {
       console.error('AREDL sync error:', error);
