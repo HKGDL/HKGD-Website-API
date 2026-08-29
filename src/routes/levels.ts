@@ -5,17 +5,21 @@ import { computePoints } from '../helpers/utils';
 import { notifyContentChanged } from '../helpers/indexnow';
 import { renumberHkgdRanks } from '../helpers/cron';
 
-const LEVELS_CACHE_KEY = 'https://hkgdl.dpdns.org/api/levels';
+const LEVELS_CACHE_URL = 'https://api.hkgdl.dpdns.org/api/levels';
 const LEVELS_CACHE_TTL = 24 * 60 * 60; // 1 day (classic list changes ~every 2 days via AREDL cron)
 
+function levelsCacheKey() {
+  return new Request(LEVELS_CACHE_URL);
+}
+
 export async function invalidateLevelsCache() {
-  await caches.default.delete(LEVELS_CACHE_KEY).catch(() => {});
+  await caches.default.delete(levelsCacheKey()).catch(() => {});
 }
 
 export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.get('/api/levels', async (c) => {
     const cache = caches.default;
-    const cached = await cache.match(LEVELS_CACHE_KEY);
+    const cached = await cache.match(levelsCacheKey());
     if (cached) {
       return new Response(cached.body, {
         status: cached.status,
@@ -62,7 +66,7 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       const response = new Response(body, {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, s-maxage=${LEVELS_CACHE_TTL}` },
       });
-      await caches.default.put(LEVELS_CACHE_KEY, response.clone());
+      await caches.default.put(levelsCacheKey(), response.clone());
       return response;
     } catch (error) {
       console.error('Error fetching levels:', error);
