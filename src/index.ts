@@ -55,11 +55,11 @@ app.use('*', async (c, next) => {
 app.get('/api', (c) => {
   return c.json({
     name: 'HKGD API',
-    version: '0.9.0',
+    version: '0.9.2',
     endpoints: {
       levels: '/api/levels',
       platformer: '/api/platformer-levels',
-      auth: '/api/auth/login',
+      auth: '/api/user/login',
       pending: '/api/pending',
       changelog: '/api/changelog',
     }

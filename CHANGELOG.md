@@ -1,5 +1,12 @@
 # HKGD API Changelog
 
+## Version 0.9.2
+
+### Removed
+- **`POST /api/auth/login`** - Legacy MOTD admin password login (superseded by user account login; frontend no longer calls it)
+- **`POST /api/auth/verify`** - Legacy admin token verification (unused)
+- **`POST /api/auth/logout`** - Stateless logout no-op (logout handled client-side)
+
 ## Version 0.8.0
 
 ### New Endpoints

@@ -1,11 +1,10 @@
 import { Hono } from 'hono';
-import { SignJWT } from 'jose';
 import bcrypt from 'bcryptjs';
 import { Bindings, safe } from '../types';
-import { authenticateToken, authenticateUser, createUserJwt } from '../helpers/auth';
+import { authenticateUser, createUserJwt } from '../helpers/auth';
 import { getClientIP, createNotification } from '../helpers/utils';
 import { sendPasswordResetEmail } from '../helpers/email';
-import { isIPBanned, recordFailedLogin, resetFailedAttempts, banForSqlInjection, detectSqlInjection, SQL_INJECTION_BAN_DURATION, MAX_LOGIN_ATTEMPTS } from '../helpers/ipban';
+import { isIPBanned, recordFailedLogin, resetFailedAttempts, banForSqlInjection, detectSqlInjection, SQL_INJECTION_BAN_DURATION } from '../helpers/ipban';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -18,57 +17,6 @@ function formatBanDuration(ms: number): string {
 }
 
 export function registerAuthRoutes(app: Hono<{ Bindings: Bindings }>) {
-  // ── Admin Auth ───────────────────────────────────────
-
-  app.post('/api/auth/login', async (c) => {
-    try {
-      const { password } = await c.req.json();
-      const ip = getClientIP(c);
-      const jwtSecret = c.env.JWT_SECRET;
-      const motdPassword = c.env.MOTD_ADMIN_PASSWORD;
-
-      if (!jwtSecret) {
-        return c.json({ error: 'Server configuration error' }, 500);
-      }
-
-      if (detectSqlInjection(password || '')) {
-        await banForSqlInjection(c.env.DB, ip);
-        return c.json({ error: `Bro just really think i will let you inject sql enjoy the 1day ban LMAO. IP Banned for ${formatBanDuration(SQL_INJECTION_BAN_DURATION)}` }, 403);
-      }
-
-      const { banned, remainingTime } = await isIPBanned(c.env.DB, ip);
-      if (banned) {
-        return c.json({ error: `IP Banned for ${formatBanDuration(remainingTime! * 1000)}. Try again later.`, remainingTime }, 403);
-      }
-
-      let role: any = null;
-      if (motdPassword && password === motdPassword) role = 'motd';
-
-      if (role !== null) {
-        await resetFailedAttempts(c.env.DB, ip);
-        const token = await new SignJWT({ isAdmin: role, timestamp: Date.now() })
-          .setProtectedHeader({ alg: 'HS256' })
-          .setExpirationTime('2h')
-          .sign(new TextEncoder().encode(jwtSecret));
-        return c.json({ success: true, user: { isAdmin: role }, token });
-      }
-
-      const attempts = await recordFailedLogin(c.env.DB, ip);
-      return c.json({ success: false, error: 'Invalid password', attemptsRemaining: Math.max(0, MAX_LOGIN_ATTEMPTS - attempts), attempts }, 401);
-    } catch (error) {
-      console.error('Login error:', error);
-      return c.json({ error: 'Login failed' }, 500);
-    }
-  });
-
-  app.post('/api/auth/verify', authenticateToken, async (c: any) => {
-    return c.json({ success: true, user: c.get('user') });
-  });
-
-  app.post('/api/auth/logout', async (c) => {
-    return c.json({ success: true, message: 'Logged out successfully' });
-  });
-
   // ── User Register ────────────────────────────────────
 
   app.post('/api/user/register', async (c) => {
