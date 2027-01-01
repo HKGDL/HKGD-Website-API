@@ -107,18 +107,28 @@ export async function syncAredlRankings(env: Bindings): Promise<number> {
 }
 
 export async function renumberHkgdRanks(db: D1Database): Promise<void> {
-  const allLevels = await db.prepare(
-    'SELECT id FROM levels WHERE (hidden IS NULL OR hidden != 1) ORDER BY aredl_rank ASC, hkgd_rank ASC'
+  // Ranked levels first (by AREDL rank), then unranked levels by their existing
+  // HKGD rank. SQLite sorts NULLs first, so an unqualified ORDER BY aredl_rank
+  // would move every unranked level to the top of the list.
+  const ranked = await db.prepare(
+    'SELECT id FROM levels WHERE aredl_rank IS NOT NULL AND (hidden IS NULL OR hidden != 1) ORDER BY aredl_rank ASC, hkgd_rank ASC'
   ).all();
+  const unranked = await db.prepare(
+    'SELECT id FROM levels WHERE aredl_rank IS NULL AND (hidden IS NULL OR hidden != 1) ORDER BY hkgd_rank ASC'
+  ).all();
+  const ids = [
+    ...(ranked.results || []).map((level: any) => level.id),
+    ...(unranked.results || []).map((level: any) => level.id),
+  ];
   let hkgdRank = 1;
   const stmts: any[] = [];
-  for (const level of (allLevels.results || [])) {
-    stmts.push(db.prepare('UPDATE levels SET hkgd_rank = ? WHERE id = ?').bind(hkgdRank, (level as any).id));
+  for (const id of ids) {
+    stmts.push(db.prepare('UPDATE levels SET hkgd_rank = ? WHERE id = ?').bind(hkgdRank, id));
     hkgdRank++;
   }
   const BATCH = 80;
   for (let i = 0; i < stmts.length; i += BATCH) {
-    try { await db.batch(stmts.slice(i, i + BATCH)); } catch {}
+    await db.batch(stmts.slice(i, i + BATCH));
   }
   await db.prepare('UPDATE levels SET hkgd_rank = 0 WHERE hidden = 1').run();
 }
@@ -134,6 +144,8 @@ export async function initUserTables(db: D1Database): Promise<void> {
   await run("ALTER TABLE claims ADD COLUMN player_name TEXT");
   await run("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0");
   await run("ALTER TABLE levels ADD COLUMN hidden INTEGER DEFAULT 0");
+  await run("ALTER TABLE pending_submissions ADD COLUMN aredl_rank INTEGER");
+  await run("ALTER TABLE pending_submissions ADD COLUMN admin_notes TEXT");
   for (const lid of HIDDEN_LEVEL_IDS) {
     await db.prepare('UPDATE levels SET hidden = 1 WHERE level_id = ?').bind(lid).run();
   }

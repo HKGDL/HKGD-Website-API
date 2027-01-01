@@ -81,23 +81,18 @@ registerMiscRoutes(app);
 export default {
   fetch: app.fetch,
   scheduled: async (controller: any, env: any, ctx: any) => {
-    if (controller.cron === '0 1 * * *') {
-      console.log('[Cron] Starting MOTD sync from Discord...');
-      try {
-        const result = await syncMotdFromDiscord(env);
-        if (result && Object.keys(result.types).length > 0) {
-          const updatedAt = new Date().toISOString();
-          const typeKeys = await saveMotdTypes(env, result.types, updatedAt);
-          console.log(`[Cron] MOTD synced: ${typeKeys.join(', ')}`);
-        } else {
-          console.error('[Cron] MOTD sync failed — no messages found');
-        }
-      } catch (e) {
-        console.error('[Cron] MOTD sync error:', e);
+    console.log(`[Cron] Triggered (${controller.cron}); starting MOTD sync from Discord...`);
+    try {
+      const result = await syncMotdFromDiscord(env);
+      if (result && Object.keys(result.types).length > 0) {
+        const updatedAt = new Date().toISOString();
+        const typeKeys = await saveMotdTypes(env, result.types, updatedAt);
+        console.log(`[Cron] MOTD synced: ${typeKeys.join(', ')}`);
+      } else {
+        console.error('[Cron] MOTD sync failed — no messages found');
       }
-      return;
+    } catch (e) {
+      console.error('[Cron] MOTD sync error:', e);
     }
-
-    console.log('[Cron] AREDL sync skipped — api.aredl.net blocks Cloudflare Worker IPs. Use admin dashboard instead.');
   }
 };

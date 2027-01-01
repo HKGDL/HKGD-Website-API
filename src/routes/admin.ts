@@ -147,17 +147,46 @@ export function registerAdminRoutes(app: Hono<{ Bindings: Bindings }>) {
         return c.json({ error: 'Status must be approved or rejected' }, 400);
       }
 
-      const claim = await c.env.DB.prepare('SELECT * FROM claims WHERE id = ?').bind(c.req.param('id')).first();
+      const claim = await c.env.DB.prepare('SELECT * FROM claims WHERE id = ?').bind(c.req.param('id')).first() as any;
       if (!claim) return c.json({ error: 'Claim not found' }, 404);
-
-      await c.env.DB.prepare('UPDATE claims SET status = ? WHERE id = ?').bind(status, (claim as any).id).run();
-
-      if ((claim as any).player_name && status === 'approved') {
-        await c.env.DB.prepare('UPDATE users SET player_name = ? WHERE id = ?').bind((claim as any).player_name, (claim as any).user_id).run();
+      if (claim.status !== 'pending') {
+        return c.json({ error: `Claim has already been ${claim.status}` }, 409);
       }
 
-      const claimTarget = (claim as any).player_name || (claim as any).level_name;
-      await createNotification(c.env.DB, (claim as any).user_id, 'claim_status',
+      const playerName = typeof claim.player_name === 'string' ? claim.player_name.trim() : '';
+      if (playerName && status === 'approved') {
+        // Make sure the player name is still free before approving.
+        const nameTaken = await c.env.DB.prepare(
+          'SELECT id, username FROM users WHERE LOWER(player_name) = LOWER(?) AND id != ? LIMIT 1'
+        ).bind(playerName, claim.user_id).first() as any;
+        if (nameTaken) {
+          return c.json({ error: `That player name is already linked to user ${nameTaken.username}` }, 409);
+        }
+        const conflictingClaim = await c.env.DB.prepare(
+          `SELECT id, user_id FROM claims
+           WHERE LOWER(player_name) = LOWER(?) AND id != ? AND user_id != ? AND status = 'approved' LIMIT 1`
+        ).bind(playerName, claim.id, claim.user_id).first() as any;
+        if (conflictingClaim) {
+          return c.json({ error: 'Another approved claim already owns that player name' }, 409);
+        }
+
+        const now = new Date().toISOString();
+        await c.env.DB.batch([
+          c.env.DB.prepare('UPDATE claims SET status = ? WHERE id = ?').bind(status, claim.id),
+          c.env.DB.prepare('UPDATE users SET player_name = ?, updated_at = ? WHERE id = ?')
+            .bind(playerName, now, claim.user_id),
+          // Resolve other pending claims for the same name so they cannot later overwrite this one.
+          c.env.DB.prepare(
+            `UPDATE claims SET status = 'rejected'
+             WHERE id != ? AND LOWER(player_name) = LOWER(?) AND status = 'pending'`
+          ).bind(claim.id, playerName),
+        ]);
+      } else {
+        await c.env.DB.prepare('UPDATE claims SET status = ? WHERE id = ?').bind(status, claim.id).run();
+      }
+
+      const claimTarget = claim.player_name || claim.level_name;
+      await createNotification(c.env.DB, claim.user_id, 'claim_status',
         `Claim ${status}`,
         `Your claim on ${claimTarget} has been ${status}.`
       );

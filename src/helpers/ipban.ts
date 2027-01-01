@@ -2,15 +2,15 @@ export const MAX_LOGIN_ATTEMPTS = 5;
 export const BAN_DURATION = 15 * 60 * 1000;
 export const SQL_INJECTION_BAN_DURATION = 24 * 60 * 60 * 1000;
 
+// Only flag actual SQL injection shapes. Earlier patterns matched normal
+// names/passwords containing apostrophes next to "or"/"and" or ending in "--".
 const SQL_INJECTION_PATTERNS = [
-  /['"]\s*(?:or|and)\s+['"]/i,
-  /['"]\s*(?:or|and)\s+\d/i,
-  /\bor\b\s+\d+\s*=\s*\d+/i,
-  /\band\b\s+\d+\s*=\s*\d+/i,
+  /['"]\s*(?:or|and)\s+['"]?[\w]+\s*=\s*['"]?[\w]+/i,
+  /\b(?:or|and)\b\s+['"]?\d+['"]?\s*=\s*['"]?\d+/i,
   /;\s*(?:drop|delete|insert|update|select|alter)\b/i,
   /\bunion\s+(?:all\s+)?select\b/i,
   /\bdrop\s+table\b/i,
-  /--\s*$/,
+  /['"]\s*--/,
   /\/\*[\s\S]+\*\//,
   /\bsleep\s*\(/i,
   /\bbenchmark\s*\(/i,

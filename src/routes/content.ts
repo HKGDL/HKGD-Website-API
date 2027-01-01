@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { Bindings, safe } from '../types';
-import { authenticateToken } from '../helpers/auth';
+import { authenticateToken, authenticateAdminOrMotd } from '../helpers/auth';
 
 export function registerContentRoutes(app: Hono<{ Bindings: Bindings }>) {
   // ── Changelog ────────────────────────────────────────
@@ -293,7 +293,7 @@ export function registerContentRoutes(app: Hono<{ Bindings: Bindings }>) {
     } catch { return c.json({ types: ['main'], messages: { main: '' } }); }
   });
 
-  app.put('/api/motd', authenticateToken, async (c: any) => {
+  app.put('/api/motd', authenticateAdminOrMotd, async (c: any) => {
     try {
       const { type, message } = await c.req.json();
       const motdType = type || 'main';
@@ -311,7 +311,7 @@ export function registerContentRoutes(app: Hono<{ Bindings: Bindings }>) {
     }
   });
 
-  app.post('/api/motd/sync-from-discord', authenticateToken, async (c: any) => {
+  app.post('/api/motd/sync-from-discord', authenticateAdminOrMotd, async (c: any) => {
     try {
       const { syncMotdFromDiscord, saveMotdTypes } = await import('../helpers/cron');
       const result = await syncMotdFromDiscord(c.env);

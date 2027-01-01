@@ -8,6 +8,17 @@ import { isIPBanned, recordFailedLogin, resetFailedAttempts, banForSqlInjection,
 
 const BCRYPT_ROUNDS = 10;
 
+function generateResetToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
 function formatBanDuration(ms: number): string {
   const hours = Math.floor(ms / (60 * 60 * 1000));
   const minutes = Math.floor((ms % (60 * 60 * 1000)) / (60 * 1000));
@@ -353,18 +364,32 @@ export function registerAuthRoutes(app: Hono<{ Bindings: Bindings }>) {
       const apiKey = c.env.RESEND_API_KEY;
       if (!apiKey) return c.json({ error: 'Email service not configured' }, 500);
 
-      const token = crypto.randomUUID();
+      // Throttle reset emails per account (max 3 requests per 10 minutes).
+      const throttleWindow = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      const recent = await c.env.DB.prepare(
+        'SELECT COUNT(*) as cnt FROM reset_tokens WHERE user_id = ? AND created_at > ?'
+      ).bind((user as any).id, throttleWindow).first() as any;
+      if ((recent?.cnt || 0) >= 3) {
+        return c.json({ success: true, message: 'If the email exists, a reset link has been sent.' });
+      }
+
+      const token = generateResetToken();
+      const tokenHash = await sha256Hex(token);
       const expiresAt = Date.now() + 5 * 60 * 1000;
       const now = new Date().toISOString();
       const tokenId = `rt-${crypto.randomUUID()}`;
 
+      // Invalidate any outstanding reset tokens for this user before issuing a new one.
+      await c.env.DB.prepare('UPDATE reset_tokens SET used = 1 WHERE user_id = ? AND used = 0')
+        .bind((user as any).id).run();
+
       await c.env.DB.prepare(`
         INSERT INTO reset_tokens (id, user_id, token, expires_at, used, created_at)
         VALUES (?, ?, ?, ?, 0, ?)
-      `).bind(tokenId, (user as any).id, token, expiresAt, now).run();
+      `).bind(tokenId, (user as any).id, tokenHash, expiresAt, now).run();
 
       const siteUrl = c.env.SITE_URL || 'https://v2.hkgdl.dpdns.org';
-      const resetUrl = `${siteUrl}/reset-password?token=${token}`;
+      const resetUrl = `${siteUrl}/reset-password?token=${encodeURIComponent(token)}`;
 
       await sendPasswordResetEmail(apiKey, email, resetUrl, (user as any).username);
 
@@ -379,21 +404,24 @@ export function registerAuthRoutes(app: Hono<{ Bindings: Bindings }>) {
     try {
       const { token, newPassword } = await c.req.json();
       if (!token || !newPassword) return c.json({ error: 'Token and new password required' }, 400);
-      if (newPassword.length < 6) return c.json({ error: 'Password must be at least 6 characters' }, 400);
+      if (typeof newPassword !== 'string' || newPassword.length < 6) return c.json({ error: 'Password must be at least 6 characters' }, 400);
 
+      const tokenHash = await sha256Hex(String(token));
       const resetToken = await c.env.DB.prepare(
         'SELECT * FROM reset_tokens WHERE token = ? AND used = 0 AND expires_at > ?'
-      ).bind(token, Date.now()).first();
+      ).bind(tokenHash, Date.now()).first();
 
       if (!resetToken) return c.json({ error: 'Invalid or expired token' }, 400);
 
       const hashedPassword = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+      const now = new Date().toISOString();
 
-      await c.env.DB.prepare('UPDATE users SET password = ? WHERE id = ?')
-        .bind(hashedPassword, (resetToken as any).user_id).run();
-
-      await c.env.DB.prepare('UPDATE reset_tokens SET used = 1 WHERE id = ?')
-        .bind((resetToken as any).id).run();
+      await c.env.DB.batch([
+        c.env.DB.prepare('UPDATE users SET password = ?, updated_at = ? WHERE id = ?')
+          .bind(hashedPassword, now, (resetToken as any).user_id),
+        c.env.DB.prepare('UPDATE reset_tokens SET used = 1 WHERE user_id = ?')
+          .bind((resetToken as any).user_id),
+      ]);
 
       return c.json({ success: true, message: 'Password reset successfully' });
     } catch (error) {
@@ -427,6 +455,12 @@ export function registerAuthRoutes(app: Hono<{ Bindings: Bindings }>) {
       const { userId, username } = c.get('user');
       const { levelId, levelName, recordDate } = await c.req.json();
       if (!levelId || !levelName) return c.json({ error: 'levelId and levelName required' }, 400);
+
+      const existingPending = await c.env.DB.prepare(
+        `SELECT id FROM claims WHERE user_id = ? AND level_id = ? AND level_name = ?
+         AND (player_name IS NULL OR player_name = '') AND status = 'pending' LIMIT 1`
+      ).bind(userId, String(levelId), String(levelName)).first();
+      if (existingPending) return c.json({ error: 'You already have a pending claim for this level' }, 409);
 
       const id = `claim-${crypto.randomUUID()}`;
       const now = new Date().toISOString();
@@ -473,13 +507,33 @@ export function registerAuthRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.post('/api/claims', authenticateUser, async (c: any) => {
     try {
       const { userId, username } = c.get('user');
-      const { playerName } = await c.req.json();
+      const body = await c.req.json();
+      const playerName = typeof body.playerName === 'string' ? body.playerName.trim() : '';
       if (!playerName) return c.json({ error: 'playerName required' }, 400);
+      if (playerName.length > 60) return c.json({ error: 'playerName is too long' }, 400);
 
       const existingClaim = await c.env.DB.prepare(
-        `SELECT id, user_id, status FROM claims WHERE LOWER(player_name) = LOWER(?) AND player_name IS NOT NULL AND player_name != ''`
-      ).bind(playerName).first();
-      if (existingClaim && (existingClaim as any).user_id !== userId) {
+        `SELECT id, user_id, status FROM claims
+         WHERE LOWER(player_name) = LOWER(?) AND player_name IS NOT NULL AND player_name != ''
+           AND user_id != ? AND status IN ('pending', 'approved')
+         LIMIT 1`
+      ).bind(playerName, userId).first();
+      if (existingClaim) {
+        return c.json({ error: 'This name is already claimed! Contact Admin for help.' }, 409);
+      }
+
+      const ownPending = await c.env.DB.prepare(
+        `SELECT id FROM claims
+         WHERE user_id = ? AND LOWER(player_name) = LOWER(?) AND status = 'pending' LIMIT 1`
+      ).bind(userId, playerName).first();
+      if (ownPending) {
+        return c.json({ error: 'You already have a pending claim for this name' }, 409);
+      }
+
+      const alreadyOwned = await c.env.DB.prepare(
+        'SELECT id FROM users WHERE LOWER(player_name) = LOWER(?) AND id != ? LIMIT 1'
+      ).bind(playerName, userId).first();
+      if (alreadyOwned) {
         return c.json({ error: 'This name is already claimed! Contact Admin for help.' }, 409);
       }
 

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { Bindings } from '../types';
+import { extractGdSongInfo, fetchGdLevelFull } from '../helpers/gd';
 
 export function registerMiscRoutes(app: Hono<{ Bindings: Bindings }>) {
   // ── GDBrowser / History GD Proxy ─────────────────────
@@ -60,17 +61,8 @@ export function registerMiscRoutes(app: Hono<{ Bindings: Bindings }>) {
       const hit = searchData.hits?.[0];
       if (!hit) return c.json({ found: false });
 
-      let song = null;
-      try {
-        const fullRes = await fetch(`https://history.geometrydash.eu/api/v1/level/${levelId}/`);
-        if (fullRes.ok) {
-          const full = await fullRes.json() as any;
-          const rec = full.records?.[0];
-          if (rec && rec.song && rec.song.song_name) {
-            song = `${rec.song.song_name}${rec.song.artist_name ? ' by ' + rec.song.artist_name : ''}`;
-          }
-        }
-      } catch {}
+      const full = await fetchGdLevelFull(levelId);
+      const { songId, songName } = extractGdSongInfo(full);
 
       return c.json({
         found: true,
@@ -80,10 +72,11 @@ export function registerMiscRoutes(app: Hono<{ Bindings: Bindings }>) {
         isPlatformer: hit.cache_length === 5,
         isDemon: (hit.cache_filter_difficulty ?? 0) >= 7,
         difficulty: DIFF_LABELS[hit.cache_filter_difficulty] || null,
-        song,
+        song: songName,
         thumbnail: hit.cache_level_string_available ? `https://levelthumbs.prevter.me/thumbnail/${levelId}` : null,
         length: hit.cache_length,
         filterDifficulty: hit.cache_filter_difficulty,
+        songId,
       });
     } catch (error) {
       console.error('Error fetching GD level:', error);

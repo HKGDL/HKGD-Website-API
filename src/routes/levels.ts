@@ -133,19 +133,19 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
     try {
       const data = await c.req.json();
       const { hkgdRank, aredlRank, pemonlistRank, name, creator, verifier, levelId,
-              description, thumbnail, songId, songName, tags, dateAdded, pack, gddlTier, nlwTier } = data;
+              description, thumbnail, songId, songName, tags, dateAdded, pack, gddlTier, nlwTier, edelEnjoyment } = data;
 
       await c.env.DB.prepare(`
         UPDATE levels SET
           hkgd_rank = ?, aredl_rank = ?, pemonlist_rank = ?, name = ?, creator = ?, verifier = ?,
           level_id = ?, description = ?, thumbnail = ?, song_id = ?, song_name = ?,
-          tags = ?, date_added = ?, pack = ?, gddl_tier = ?, nlw_tier = ?
+          tags = ?, date_added = ?, pack = ?, gddl_tier = ?, nlw_tier = ?, edel_enjoyment = ?
         WHERE id = ?
       `).bind(
         safe(hkgdRank), safe(aredlRank), safe(pemonlistRank),
         safe(name), safe(creator), safe(verifier), safe(levelId),
         safe(description), safe(thumbnail), safe(songId), safe(songName),
-        JSON.stringify(tags || []), safe(dateAdded), safe(pack), safe(gddlTier), safe(nlwTier),
+        JSON.stringify(tags || []), safe(dateAdded), safe(pack), safe(gddlTier), safe(nlwTier), safe(edelEnjoyment),
         c.req.param('id')
       ).run();
 
@@ -161,9 +161,13 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.delete('/api/levels/:id', authenticateToken, async (c) => {
     try {
       const id = c.req.param('id');
+      const level = await c.env.DB.prepare('SELECT id, level_id FROM levels WHERE id = ?').bind(id).first() as any;
+      if (!level) return c.json({ error: 'Level not found' }, 404);
+      const gameId = level.level_id || '';
       await c.env.DB.prepare('DELETE FROM records WHERE level_id = ?').bind(id).run();
-      await c.env.DB.prepare('DELETE FROM claims WHERE level_id = ?').bind(id).run();
-      await c.env.DB.prepare("UPDATE pending_submissions SET status = 'deleted' WHERE level_id = ? AND status IN ('pending', 'approved')").bind(id).run();
+      // Claims and submissions can reference either the database PK or the GD level ID.
+      await c.env.DB.prepare('DELETE FROM claims WHERE level_id = ? OR level_id = ?').bind(id, gameId).run();
+      await c.env.DB.prepare("UPDATE pending_submissions SET status = 'deleted' WHERE (level_id = ? OR level_id = ?) AND status IN ('pending', 'approved')").bind(id, gameId).run();
       await c.env.DB.prepare('DELETE FROM levels WHERE id = ?').bind(id).run();
       await renumberHkgdRanks(c.env.DB);
       notifyContentChanged(c.env);
@@ -263,16 +267,16 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
       const recordId = parseInt(c.req.param('recordId'));
       const record = await c.env.DB.prepare('SELECT level_id, player FROM records WHERE id = ?').bind(recordId).first() as any;
       if (!record) return c.json({ error: 'Record not found' }, 404);
+      const level = await c.env.DB.prepare('SELECT level_id FROM levels WHERE id = ?').bind(record.level_id).first() as any;
+      const gameId = level?.level_id || '';
       await c.env.DB.prepare('DELETE FROM records WHERE id = ?').bind(recordId).run();
       await c.env.DB.prepare(`
         UPDATE pending_submissions SET status = 'deleted'
-        WHERE status = 'approved' AND level_id = ?
+        WHERE status = 'approved' AND (level_id = ? OR level_id = ?)
           AND (submitted_by = ? OR JSON_EXTRACT(record_data, '$.player') = ?)
-      `).bind(record.level_id, record.player, record.player).run();
-      const remaining = await c.env.DB.prepare('SELECT COUNT(*) as cnt FROM records WHERE level_id = ?').bind(record.level_id).first() as any;
-      if (remaining && remaining.cnt === 0) {
-        await c.env.DB.prepare('DELETE FROM levels WHERE id = ?').bind(record.level_id).run();
-      }
+      `).bind(record.level_id, gameId, record.player, record.player).run();
+      // Deleting the last record must not delete the level itself.
+      notifyContentChanged(c.env);
       await invalidateLevelsCache();
       return c.json({ message: 'Record deleted successfully' });
     } catch (error) {
@@ -285,22 +289,34 @@ export function registerLevelRoutes(app: Hono<{ Bindings: Bindings }>) {
 
   app.post('/api/admin/recalculate-points', authenticateToken, async (c: any) => {
     try {
-      const totalLevelsResult = await c.env.DB.prepare('SELECT COUNT(*) as count FROM levels WHERE hkgd_rank IS NOT NULL').first();
+      const totalLevelsResult = await c.env.DB.prepare(
+        'SELECT COUNT(*) as count FROM levels WHERE hkgd_rank IS NOT NULL AND hkgd_rank > 0 AND (hidden IS NULL OR hidden != 1)'
+      ).first();
       const totalLevels = (totalLevelsResult as any)?.count || 0;
       if (totalLevels === 0) return c.json({ error: 'No levels found' }, 400);
 
-      const levels = await c.env.DB.prepare('SELECT id, hkgd_rank FROM levels WHERE hkgd_rank IS NOT NULL').all();
-      let updated = 0;
-
+      const levels = await c.env.DB.prepare(
+        'SELECT id, hkgd_rank FROM levels WHERE hkgd_rank IS NOT NULL AND hkgd_rank > 0 AND (hidden IS NULL OR hidden != 1)'
+      ).all();
+      const stmts: any[] = [];
       for (const level of (levels.results || [])) {
         const points = computePoints((level as any).hkgd_rank, totalLevels);
-        await c.env.DB.prepare('UPDATE records SET points = ? WHERE level_id = ? AND points IS NULL')
-          .bind(points, (level as any).id).run();
-        updated++;
+        stmts.push(c.env.DB.prepare('UPDATE records SET points = ? WHERE level_id = ?')
+          .bind(points, (level as any).id));
+      }
+      let updatedRecords = 0;
+      for (let i = 0; i < stmts.length; i += 80) {
+        const results = await c.env.DB.batch(stmts.slice(i, i + 80));
+        updatedRecords += results.reduce((sum: number, r: any) => sum + (r?.meta?.changes || 0), 0);
       }
 
+      notifyContentChanged(c.env);
       await invalidateLevelsCache();
-      return c.json({ success: true, message: `Set points for ${updated} levels (existing points preserved)` });
+      return c.json({
+        success: true,
+        message: `Recalculated points for ${updatedRecords} record(s) across ${levels.results?.length || 0} level(s)`,
+        updatedRecords,
+      });
     } catch (error) {
       console.error('Recalculate points error:', error);
       return c.json({ error: 'Failed to recalculate points' }, 500);

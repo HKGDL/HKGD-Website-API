@@ -3,6 +3,7 @@ import { Bindings, safe } from '../types';
 import { authenticateToken } from '../helpers/auth';
 import { computePoints } from '../helpers/utils';
 import { notifyContentChanged } from '../helpers/indexnow';
+import { extractGdSongInfo, fetchGdLevelFull } from '../helpers/gd';
 
 export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
   app.get('/api/platformer-levels', async (c) => {
@@ -107,7 +108,7 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
         UPDATE platformer_levels SET hkgd_plat_rank = ?, hkgd_rank = ?, name = ?, creator = ?, verifier = ?, level_id = ?,
           description = ?, thumbnail = ?, song_id = ?, song_name = ?, tags = ?, date_added = ?, pack = ?, difficulty = ?
         WHERE id = ?
-      `).bind(safe(hkgdPlatRank ?? hkgdRank), safe(hkgdRank), safe(name), safe(creator), safe(verifier), safe(levelId),
+      `).bind(safe(hkgdPlatRank === '' || hkgdPlatRank == null ? null : hkgdPlatRank), safe(hkgdRank), safe(name), safe(creator), safe(verifier), safe(levelId),
         safe(description), safe(thumbnail), safe(songId), safe(songName),
         JSON.stringify(tags || []), safe(dateAdded), safe(pack), safe(difficulty), c.req.param('id')).run();
       notifyContentChanged(c.env);
@@ -120,11 +121,21 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
 
   app.delete('/api/platformer-levels/:id', authenticateToken, async (c) => {
     try {
-      const plat = await c.env.DB.prepare('SELECT level_id FROM platformer_levels WHERE id = ?').bind(c.req.param('id')).first() as any;
-      if (plat?.level_id) {
-        await c.env.DB.prepare("UPDATE pending_submissions SET status = 'deleted' WHERE is_platformer = 1 AND level_id = ? AND status IN ('pending', 'approved')").bind(plat.level_id).run();
+      const id = c.req.param('id');
+      const plat = await c.env.DB.prepare('SELECT id, level_id FROM platformer_levels WHERE id = ?').bind(id).first() as any;
+      if (!plat) return c.json({ error: 'Platformer level not found' }, 404);
+      const gameId = String(plat.level_id || '');
+      await c.env.DB.prepare('DELETE FROM platformer_records WHERE level_id = ?').bind(id).run();
+      if (gameId) {
+        await c.env.DB.prepare(
+          "UPDATE pending_submissions SET status = 'deleted' WHERE is_platformer = 1 AND (level_id = ? OR level_id = ?) AND status IN ('pending', 'approved')"
+        ).bind(id, gameId).run();
+      } else {
+        await c.env.DB.prepare(
+          "UPDATE pending_submissions SET status = 'deleted' WHERE is_platformer = 1 AND level_id = ? AND status IN ('pending', 'approved')"
+        ).bind(id).run();
       }
-      await c.env.DB.prepare('DELETE FROM platformer_levels WHERE id = ?').bind(c.req.param('id')).run();
+      await c.env.DB.prepare('DELETE FROM platformer_levels WHERE id = ?').bind(id).run();
       notifyContentChanged(c.env);
       return c.json({ message: 'Platformer level deleted successfully' });
     } catch (error) {
@@ -208,19 +219,23 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
       const recordId = parseInt(c.req.param('recordId'));
       const record = await c.env.DB.prepare('SELECT level_id, player FROM platformer_records WHERE id = ?').bind(recordId).first() as any;
       if (!record) return c.json({ error: 'Platformer record not found' }, 404);
-      await c.env.DB.prepare('DELETE FROM platformer_records WHERE id = ?').bind(recordId).run();
       const plat = await c.env.DB.prepare('SELECT level_id FROM platformer_levels WHERE id = ?').bind(record.level_id).first() as any;
-      if (plat?.level_id) {
+      const gameId = String(plat?.level_id || '');
+      await c.env.DB.prepare('DELETE FROM platformer_records WHERE id = ?').bind(recordId).run();
+      if (gameId) {
+        await c.env.DB.prepare(`
+          UPDATE pending_submissions SET status = 'deleted'
+          WHERE status = 'approved' AND is_platformer = 1 AND (level_id = ? OR level_id = ?)
+            AND (submitted_by = ? OR JSON_EXTRACT(record_data, '$.player') = ?)
+        `).bind(record.level_id, gameId, record.player, record.player).run();
+      } else {
         await c.env.DB.prepare(`
           UPDATE pending_submissions SET status = 'deleted'
           WHERE status = 'approved' AND is_platformer = 1 AND level_id = ?
             AND (submitted_by = ? OR JSON_EXTRACT(record_data, '$.player') = ?)
-        `).bind(plat.level_id, record.player, record.player).run();
+        `).bind(record.level_id, record.player, record.player).run();
       }
-      const remaining = await c.env.DB.prepare('SELECT COUNT(*) as cnt FROM platformer_records WHERE level_id = ?').bind(record.level_id).first() as any;
-      if (remaining && remaining.cnt === 0) {
-        await c.env.DB.prepare('DELETE FROM platformer_levels WHERE id = ?').bind(record.level_id).run();
-      }
+      // Deleting the last record must not delete the level itself.
       return c.json({ message: 'Platformer record deleted successfully' });
     } catch (error) {
       console.error('Error deleting platformer record:', error);
@@ -234,31 +249,42 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
     try {
       const levels = await c.env.DB.prepare(`
         SELECT id, level_id, name, creator, verifier, thumbnail, song_id, song_name
-        FROM platformer_levels ORDER BY hkgd_rank ASC LIMIT 30
+        FROM platformer_levels ORDER BY hkgd_plat_rank ASC, hkgd_rank ASC LIMIT 30
       `).all();
       const updates: any[] = [];
+      const updateStmts: any[] = [];
       for (const level of (levels.results || [])) {
         try {
-          const response = await fetch(`https://history.geometrydash.eu/api/v1/search/level/advanced/?query=${level.level_id}&limit=1&filter=online_id%3D${level.level_id}`);
-          if (response.ok) {
-            const data = await response.json() as any;
-            const hit = data.hits?.[0];
-            if (hit) {
-              const updatesObj: any = {};
-              if (hit.cache_username && hit.cache_username !== level.creator) updatesObj.creator = hit.cache_username;
-              const newThumbnail = hit.cache_level_string_available ? `https://levelthumbs.prevter.me/thumbnail/${level.level_id}` : null;
-              if (newThumbnail && newThumbnail !== level.thumbnail) updatesObj.thumbnail = newThumbnail;
-              if (hit.cache_song_id && hit.cache_song_id !== level.song_id?.toString()) updatesObj.song_id = hit.cache_song_id.toString();
-              if (Object.keys(updatesObj).length > 0) {
-                const setClause = Object.keys(updatesObj).map(k => `${k} = ?`).join(', ');
-                await c.env.DB.prepare(`UPDATE platformer_levels SET ${setClause} WHERE id = ?`).bind(...Object.values(updatesObj), level.id).run();
-                updates.push({ id: level.id, name: level.name, changes: updatesObj });
-              }
+          const full = await fetchGdLevelFull(level.level_id);
+          if (full) {
+            const rec = Array.isArray(full.records) ? full.records[0] : null;
+            const updatesObj: any = {};
+            const creator = full.cache_username || rec?.cached_user_info?.username;
+            if (creator && creator !== level.creator) updatesObj.creator = creator;
+            const newThumbnail = `https://levelthumbs.prevter.me/thumbnail/${level.level_id}`;
+            if (newThumbnail !== level.thumbnail) updatesObj.thumbnail = newThumbnail;
+
+            const { songId, songName } = extractGdSongInfo(full);
+            const currentSongId = level.song_id != null ? String(level.song_id) : '';
+            if (songId !== null && songId !== currentSongId) {
+              updatesObj.song_id = songId;
+              if (songName) updatesObj.song_name = songName;
+              else if (level.song_name) updatesObj.song_name = null;
+            } else if (songName && songName !== level.song_name) {
+              updatesObj.song_name = songName;
             }
+
+            if (Object.keys(updatesObj).length > 0) {
+              const setClause = Object.keys(updatesObj).map(k => `${k} = ?`).join(', ');
+              updateStmts.push(c.env.DB.prepare(`UPDATE platformer_levels SET ${setClause} WHERE id = ?`).bind(...Object.values(updatesObj), level.id));
+              updates.push({ id: level.id, name: level.name, changes: updatesObj });
+            }
+          } else {
+            await new Promise(r => setTimeout(r, 20));
           }
-          await new Promise(r => setTimeout(r, 20));
         } catch (err) { console.error(`Failed to fetch ${level.name}:`, err); }
       }
+      if (updateStmts.length) await c.env.DB.batch(updateStmts);
       return c.json({ success: true, message: `Synced details for ${updates.length} platformer levels`, updatedLevels: updates.length, details: updates.slice(0, 10) });
     } catch (error) {
       console.error('Platformer level details sync error:', error);
@@ -283,17 +309,16 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
           if (existing) { results.push({ name, status: 'skipped', reason: 'already exists' }); continue; }
 
           let details: any = null;
-          try {
-            const response = await fetch(`https://history.geometrydash.eu/api/v1/search/level/advanced/?query=${levelId}&limit=1&filter=online_id%3D${levelId}`);
-            if (response.ok) details = ((await response.json()) as any).hits?.[0];
-          } catch {}
+          try { details = await fetchGdLevelFull(levelId); } catch {}
+          const { songId, songName } = extractGdSongInfo(details);
 
           await c.env.DB.prepare(`
-            INSERT INTO platformer_levels (id, hkgd_plat_rank, hkgd_rank, name, creator, verifier, level_id, thumbnail, tags, date_added)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO platformer_levels (id, hkgd_plat_rank, hkgd_rank, name, creator, verifier, level_id, thumbnail, song_id, song_name, tags, date_added)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).bind(id, hkgdPlatRank ?? hkgdRank, hkgdRank, details?.cache_level_name || name, details?.cache_username || creator || 'Unknown',
             details?.cache_username || creator || 'Unknown', levelId,
-            details?.cache_level_string_available ? `https://levelthumbs.prevter.me/thumbnail/${levelId}` : null,
+            `https://levelthumbs.prevter.me/thumbnail/${levelId}`,
+            songId, songName,
             JSON.stringify(['Platformer']), new Date().toISOString()).run();
 
           if (records && Array.isArray(records)) {
@@ -320,22 +345,27 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
     try {
       const levels = await c.env.DB.prepare('SELECT id, level_id, name, hkgd_plat_rank FROM platformer_levels ORDER BY hkgd_plat_rank ASC').all();
       let updated = 0;
+      const updateStmts: any[] = [];
       for (const level of (levels.results || [])) {
         try {
-          const response = await fetch(`https://history.geometrydash.eu/api/v1/search/level/advanced/?query=${level.level_id}&limit=1&filter=online_id%3D${level.level_id}`);
-          if (response.ok) {
-            const data = await response.json() as any;
-            const hit = data.hits?.[0];
-            if (hit) {
-              await c.env.DB.prepare(`UPDATE platformer_levels SET name = ?, creator = ?, verifier = ?, thumbnail = ?, song_id = ?, song_name = ? WHERE id = ?`)
-                .bind(hit.cache_level_name || level.name, hit.cache_username || 'Unknown', hit.cache_username || 'Unknown',
-                  hit.cache_level_string_available ? `https://levelthumbs.prevter.me/thumbnail/${level.level_id}` : null,
-                  hit.cache_song_id?.toString() || null, null, level.id).run();
-              updated++;
-            }
+          const full = await fetchGdLevelFull(level.level_id);
+          if (full) {
+            const rec = Array.isArray(full.records) ? full.records[0] : null;
+            const { songId, songName } = extractGdSongInfo(full);
+            const creator = full.cache_username || rec?.cached_user_info?.username || 'Unknown';
+            updateStmts.push(c.env.DB.prepare(`UPDATE platformer_levels SET name = ?, creator = ?, verifier = ?, thumbnail = ?, song_id = ?, song_name = ? WHERE id = ?`)
+              .bind(full.cache_level_name || level.name, creator, creator,
+                `https://levelthumbs.prevter.me/thumbnail/${level.level_id}`,
+                songId, songName, level.id));
+            updated++;
+          } else {
+            await new Promise(r => setTimeout(r, 20));
           }
-          await new Promise(r => setTimeout(r, 20));
         } catch {}
+      }
+      const BATCH = 80;
+      for (let i = 0; i < updateStmts.length; i += BATCH) {
+        await c.env.DB.batch(updateStmts.slice(i, i + BATCH));
       }
       return c.json({ success: true, message: `Synced ${updated} platformer levels` });
     } catch (error) {
@@ -347,7 +377,7 @@ export function registerPlatformerRoutes(app: Hono<{ Bindings: Bindings }>) {
 
 // Place a platformer level at a rank with insert semantics: all levels at/above
 // the target rank shift down by one, and the moved level's old slot is closed.
-async function applyRankWithShift(db: D1Database, id: string, newRank: number | null) {
+export async function applyRankWithShift(db: D1Database, id: string, newRank: number | null) {
   const level = await db.prepare('SELECT hkgd_plat_rank FROM platformer_levels WHERE id = ?').bind(id).first() as any;
   if (!level) return;
   const oldRank = level.hkgd_plat_rank != null ? Number(level.hkgd_plat_rank) : null;
